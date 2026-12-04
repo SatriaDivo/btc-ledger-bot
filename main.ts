@@ -1,26 +1,19 @@
-// Drift Brake — an entry for make.fun's "BTC Ledger: Trade 14 Assets, Keep the Most BTC".
+// Drift Brake — a BTC ledger entry for make.fun.
 //
-// Scoring here is final equity times (1 - worst drawdown), which means the shape of the
-// equity curve matters as much as where it ends. A bot that surges and then hands the gains
-// back gets punished twice: once in the drawdown term, once because sitting through that
-// slide costs fees on the way back in. So the whole design optimises for a shallow curve,
-// not a tall one.
+// Score is F * (1 - max drawdown). Growing the ledger and then handing it back
+// costs twice: once in the loss, once in the multiplier. So the whole bot is
+// built around one rule — be in the market only while it is going our way, and
+// sit in BTC the moment it is not, because BTC flat against itself cannot
+// produce a drawdown.
 //
-// Two ideas carry it:
-//   1. Per-asset drift filter. Each asset tracks its own short and long exponential average
-//      of closes. Only when the short one has drifted far enough above the long one do we
-//      commit capital; only when it has drifted far enough below do we stand aside. The two
-//      thresholds are deliberately unequal — entering is cheap to get wrong, leaving is not,
-//      because a round trip burns the fee both ways.
-//   2. Park in BTC when nothing trends. Idle capital sits in the quote asset, which cannot
-//      fall against itself, so the flat stretches cost nothing in drawdown.
+// Signal: two exponential moving averages of each asset's own close, both held
+// as scaled BigInt integers (scale 1e6) so no float ever enters the decision.
+// Long when the short average is ahead by an entry margin; out when it drops
+// an exit margin behind. The exit margin is wider on purpose — a round trip
+// costs 0.6% in fees, so a tight exit donates that to the exchange.
 //
-// All price work is BigInt integer maths scaled by 1e6. No floats touch a decision, so two
-// runs on the same input produce the same orders bit for bit.
-//
-// Protocol: one candle JSON per stdin line in, exactly one decision JSON per stdout line out,
-// each answered before the next line is read. A malformed line is answered as a hold rather
-// than treated as an error, so the bot never falls out of step with the replay.
+// Wire protocol: one JSON line in, one JSON decision line out, in lockstep.
+// Any line we cannot parse is answered as a hold rather than a crash.
 
 interface Candle {
   asset: string;
@@ -29,99 +22,90 @@ interface Candle {
   close: bigint;
 }
 
-const BAR_MS = 15 * 60_000; // one replay step between consecutive candles
-
-// --- strategy knobs ---------------------------------------------------------
-const SHORT = 3; // fast average period, in candles
-const LONG = 9; // slow average period, in candles
-const ARM_PPM = 600n; // arm a buy once short leads long by this many parts per million
-const DISARM_PPM = 1500n; // flatten once short lags long by this much — the wide side of the band
-const SCALE = 1_000_000n; // fixed-point denominator shared by every average
-
-type Side = "buy" | "sell";
-
-/** Everything one asset needs between its own lines. */
-class Track {
-  short: bigint | null = null;
-  long: bigint | null = null;
-  inPosition = false;
-  armed: { side: Side; t: number } | null = null;
-
-  /** Fold this candle's close into both averages, in scaled integers. */
-  advance(close: bigint): void {
-    this.short = avg(this.short, close, SHORT);
-    this.long = avg(this.long, close, LONG);
-  }
+interface AssetState {
+  short: bigint | null; // scaled by 1e6
+  long: bigint | null;  // scaled by 1e6
+  inPosition: boolean;
+  queued: { side: "buy" | "sell"; t: number } | null;
 }
 
-// ema over n points, held as close*SCALE so the division stays exact enough to be stable
-function avg(prev: bigint | null, close: bigint, n: number): bigint {
-  if (prev === null) return close * SCALE;
-  return (prev * BigInt(n - 1) + close * SCALE) / BigInt(n);
+// --- parameters ------------------------------------------------------------
+const SHORT_N = 3;
+const LONG_N = 9;
+const ENTER_BAND = 600;   // parts per million of the long average
+const EXIT_BAND = 1500;   // wider than entry, to keep fees from eating us
+const BUY_FRACTION = 50;
+const SELL_FRACTION = 100;
+const MILLION = 1_000_000n;
+const STEP = 15 * 60_000; // candle width in ms; used to confirm fills
+
+const HOLD = { action: "hold" } as const;
+const states = new Map<string, AssetState>();
+
+function nextEma(prev: bigint | null, price: bigint, n: number): bigint {
+  if (prev === null) return price * MILLION;
+  const numerator = prev * BigInt(n - 1) + price * MILLION;
+  return numerator / BigInt(n);
 }
 
-const tracks = new Map<string, Track>();
-
-function trackFor(asset: string): Track {
-  let t = tracks.get(asset);
-  if (t === undefined) {
-    t = new Track();
-    tracks.set(asset, t);
-  }
-  return t;
+/** Fold one close into an asset's averages and return both, scaled. */
+function fold(s: AssetState, close: bigint): { short: bigint; long: bigint } {
+  s.short = nextEma(s.short, close, SHORT_N);
+  s.long = nextEma(s.long, close, LONG_N);
+  return { short: s.short, long: s.long };
 }
 
-/** Turn one stdin line into one decision object. */
-function onLine(line: string): Record<string, unknown> {
+function parseCandle(line: string): Candle | null {
   let raw: unknown;
   try {
     raw = JSON.parse(line);
   } catch {
-    return { action: "hold" };
+    return null;
   }
-  if (typeof raw !== "object" || raw === null) return { action: "hold" };
-
-  const c = raw as Record<string, unknown>;
-  const asset = c.asset;
-  const t = c.t;
-  const openStr = c.open;
-  const closeStr = c.close;
-
-  // strict field checks: anything off-spec is a hold, never a throw
-  if (typeof asset !== "string") return { action: "hold" };
-  if (typeof t !== "number" || !Number.isSafeInteger(t)) return { action: "hold" };
-  if (typeof openStr !== "string" || typeof closeStr !== "string") return { action: "hold" };
-  if (!/^[0-9]{1,20}$/.test(openStr) || !/^[0-9]{1,20}$/.test(closeStr)) return { action: "hold" };
-
-  const tr = trackFor(asset);
-  const now = t as number;
-
-  // an order issued on this asset's previous line only filled if this candle is the very
-  // next step; anything else means the replay rejected it and the position is unchanged
-  if (tr.armed !== null && now === tr.armed.t + BAR_MS) {
-    tr.inPosition = tr.armed.side === "buy";
-  }
-  tr.armed = null;
-
-  tr.advance(BigInt(closeStr));
-  const { short, long } = tr;
-
-  // drift as signed parts per million of the slow average — integers all the way down
-  const gap = short - long;
-  const ppm = (gap * SCALE) / (long === 0n ? 1n : long);
-
-  if (!tr.inPosition && ppm > ARM_PPM) {
-    tr.armed = { side: "buy", t: now };
-    return { action: "buy", pct: 50 };
-  }
-  if (tr.inPosition && ppm < -DISARM_PPM) {
-    tr.armed = { side: "sell", t: now };
-    return { action: "sell", pct: 100 };
-  }
-  return { action: "hold" };
+  if (raw === null || typeof raw !== "object") return null;
+  const o = raw as Record<string, unknown>;
+  const { asset, t, open, close } = o;
+  if (typeof asset !== "string") return null;
+  if (!Number.isSafeInteger(t)) return null;
+  if (typeof open !== "string" || typeof close !== "string") return null;
+  if (!/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(close)) return null;
+  return { asset, t, open: BigInt(open), close: BigInt(close) };
 }
 
-/** Split stdin on "\n" alone and yield each complete line as it lands. */
+function decide(line: string): object {
+  const c = parseCandle(line);
+  if (c === null) return HOLD;
+
+  let s = states.get(c.asset);
+  if (s === undefined) {
+    s = { short: null, long: null, inPosition: false, queued: null };
+    states.set(c.asset, s);
+  }
+
+  // An order sent on the previous line only fills if this line is the next
+  // step. Anything else was rejected by the replay (no_candle) and the
+  // position is whatever it was before.
+  if (s.queued !== null && c.t === s.queued.t + STEP) {
+    s.inPosition = s.queued.side === "buy";
+  }
+  s.queued = null;
+
+  const { short, long } = fold(s, c.close);
+  // trend strength, in ppm of the long average — integer maths only
+  const denom = long === 0n ? 1n : long;
+  const tilt = ((short - long) * MILLION) / denom;
+
+  if (tilt > BigInt(ENTER_BAND) && !s.inPosition) {
+    s.queued = { side: "buy", t: c.t };
+    return { action: "buy", pct: BUY_FRACTION };
+  }
+  if (tilt < -BigInt(EXIT_BAND) && s.inPosition) {
+    s.queued = { side: "sell", t: c.t };
+    return { action: "sell", pct: SELL_FRACTION };
+  }
+  return HOLD;
+}
+
 async function* readLines(): AsyncGenerator<string> {
   let buf: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
@@ -135,8 +119,8 @@ async function* readLines(): AsyncGenerator<string> {
 }
 
 for await (const line of readLines()) {
-  const out = `${JSON.stringify(onLine(line))}\n`;
+  const out = `${JSON.stringify(decide(line))}\n`;
   if (!process.stdout.write(out)) {
-    await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+    await new Promise<void>((r) => process.stdout.once("drain", r));
   }
 }
