@@ -1,19 +1,22 @@
 // Drift Brake — a BTC ledger entry for make.fun.
 //
-// Score is F * (1 - max drawdown). Growing the ledger and then handing it back
-// costs twice: once in the loss, once in the multiplier. So the whole bot is
-// built around one rule — be in the market only while it is going our way, and
-// sit in BTC the moment it is not, because BTC flat against itself cannot
-// produce a drawdown.
+// Why drawdown, not return: the score is F * (1 - max drawdown), where F is the
+// final ledger. Growing fast and then handing it back costs twice over — once in
+// the loss itself, and again because F is taken at the end, not the peak. So the
+// bot is built around one rule: be in the market only while it is going our way,
+// and sit in BTC the moment it is not. BTC flat against itself cannot produce a
+// drawdown, which is what keeps the worst drawdown shallow.
 //
-// Signal: two exponential moving averages of each asset's own close, both held
-// as scaled BigInt integers (scale 1e6) so no float ever enters the decision.
-// Long when the short average is ahead by an entry margin; out when it drops
-// an exit margin behind. The exit margin is wider on purpose — a round trip
-// costs 0.6% in fees, so a tight exit donates that to the exchange.
+// Signal, per asset on that asset's own line: two exponential moving averages of
+// the close, both held as BigInt integers scaled by 1e6, so no float ever enters
+// a decision. Long when the short average is ahead by an entry margin; out when
+// it drops an exit margin behind. The two margins differ on purpose — a round
+// trip costs 0.6% in fees, so a tight exit donates that to the exchange and a
+// wide one makes the market pay for the trade instead.
 //
 // Wire protocol: one JSON line in, one JSON decision line out, in lockstep.
-// Any line we cannot parse is answered as a hold rather than a crash.
+// Any line that cannot be parsed is answered as a hold rather than a crash, so
+// the bot stays in step with the replay whatever arrives.
 
 interface Candle {
   asset: string;
